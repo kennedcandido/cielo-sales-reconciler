@@ -3,23 +3,30 @@
 
   const CieloApp = (global.CieloApp = global.CieloApp || {});
 
-  // Colunas administrativas/redundantes removidas do relatório Cielo
+  // Colunas administrativas/redundantes removidas do relatório Cielo (normalizadas sem acento)
   const REMOVER = [
     "ESTABELECIMENTO",
     "CPF",
     "CPF/CNPJ DO ESTABELECIMENTO",
     "NUMERO DA MAQUINA",
-    "NÚMERO DA MÁQUINA",
     "NSU/DOC",
-    "CÓDIGO DE AUTORIZAÇÃO",
-    "CODIGO DE AUTORIZAÇÃO",
-    "NÚMERO DO CARTÃO",
-    "NUMERO DO CARTÃO",
+    "CODIGO DE AUTORIZACAO",
+    "NUMERO DO CARTAO",
     "MOTIVO",
     "STATUS DA VENDA",
     "CANAL DA VENDA",
     "TIPO DE CAPTURA",
   ];
+  const REMOVER_SET = new Set(REMOVER);
+
+  function normalizeHeader(val) {
+    return String(val ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toUpperCase();
+  }
 
   function parseCieloWorkbook(arrayBuffer) {
     const utils = CieloApp.utils;
@@ -35,14 +42,18 @@
     const ws = wb.Sheets[wb.SheetNames[0]];
     const rawRows = global.XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
 
+    // Localiza a linha REAL do cabeçalho da tabela (célula exata "Número do pedido"),
+    // evitando falso positivo em linhas de título/filtros no topo do relatório Cielo.
     let headerRow = -1;
     for (let i = 0; i < rawRows.length; i++) {
       const row = rawRows[i];
       if (!Array.isArray(row)) continue;
-      const txt = Array.from(row, (v) => String(v ?? "")).join("|").toUpperCase();
-      if (txt.includes("NÚMERO DO PEDIDO") || txt.includes("NUMERO DO PEDIDO")) {
+      const normalizedCells = Array.from(row, normalizeHeader);
+      if (normalizedCells.includes("NUMERO DO PEDIDO")) {
         headerRow = i;
-        break;
+        if (normalizedCells.includes("TID") || normalizedCells.includes("VALOR BRUTO")) {
+          break;
+        }
       }
     }
 
@@ -50,34 +61,29 @@
       throw new Error("Cabeçalho 'Número do pedido' não encontrado na planilha.");
     }
 
-    const allHeaders = Array.from(rawRows[headerRow], (v) => String(v ?? "").trim());
+    const allHeaders = Array.from(rawRows[headerRow], (v) =>
+      String(v ?? "").replace(/\s+/g, " ").trim()
+    );
+    const allHeadersNorm = allHeaders.map(normalizeHeader);
     const dataRows = rawRows.slice(headerRow + 1);
 
-    const idxPedido = allHeaders.findIndex((h) => {
-      const up = String(h ?? "").toUpperCase();
-      return up === "NÚMERO DO PEDIDO" || up === "NUMERO DO PEDIDO";
-    });
-    const idxTid = allHeaders.findIndex((h) => String(h ?? "").toUpperCase() === "TID");
+    const idxPedido = allHeadersNorm.indexOf("NUMERO DO PEDIDO");
+    const idxTid = allHeadersNorm.indexOf("TID");
 
-    // Mantém apenas colunas relevantes até o TID (descarta colunas posteriores e da lista REMOVER)
+    // Mantém apenas colunas relevantes até o TID (descarta colunas posteriores, vazias e da lista REMOVER)
     const keptIndexes = [];
     for (let i = 0; i < allHeaders.length; i++) {
-      const nome = String(allHeaders[i] ?? "").toUpperCase();
+      const nome = allHeadersNorm[i];
+      if (!nome) continue;
       if (idxTid >= 0 && i > idxTid) continue;
-      if (REMOVER.includes(nome)) continue;
-      if (nome === "NÚMERO DO PEDIDO" || nome === "NUMERO DO PEDIDO") continue;
-      if (!nome) {
-        const colHasData = dataRows.some(
-          (r) => Array.isArray(r) && String(r[i] ?? "").trim() !== ""
-        );
-        if (!colHasData) continue;
-      }
+      if (REMOVER_SET.has(nome)) continue;
+      if (nome === "NUMERO DO PEDIDO") continue;
       keptIndexes.push(i);
     }
 
     const headers = keptIndexes.map((i) => allHeaders[i]);
     const idxValorBrutoInKept = headers.findIndex(
-      (h) => String(h ?? "").toUpperCase() === "VALOR BRUTO"
+      (h) => normalizeHeader(h) === "VALOR BRUTO"
     );
 
     let ignoredCount = 0;
