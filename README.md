@@ -128,4 +128,8 @@ Ready-to-use deployment scripts in `deploy/` configure the server to boot automa
 
 ## Screenshots
 
-> *(Add Light and Dark mode screenshots here using the fictional spreadsheets in `examples/`.)*
+### Light Mode
+![Light Mode](docs/screenshots/themelight.png)
+
+### Dark Mode
+![Dark Mode](docs/screenshots/themedark.png)
