@@ -3,21 +3,19 @@
 
   const CieloApp = (global.CieloApp = global.CieloApp || {});
 
-  // Colunas administrativas/redundantes removidas do relatório Cielo (normalizadas sem acento)
-  const REMOVER = [
-    "ESTABELECIMENTO",
-    "CPF",
-    "CPF/CNPJ DO ESTABELECIMENTO",
-    "NUMERO DA MAQUINA",
-    "NSU/DOC",
-    "CODIGO DE AUTORIZACAO",
-    "NUMERO DO CARTAO",
-    "MOTIVO",
-    "STATUS DA VENDA",
-    "CANAL DA VENDA",
-    "TIPO DE CAPTURA",
+  // Únicas colunas exibidas na tabela, na ordem exata do relatório Cielo
+  const COLUNAS_PERMITIDAS = [
+    { label: "Data da venda", keys: ["DATA DA VENDA"] },
+    { label: "Hora da venda", keys: ["HORA DA VENDA", "HORA"] },
+    { label: "Forma de pagamento", keys: ["FORMA DE PAGAMENTO"] },
+    {
+      label: "Quantidade total de parcelas",
+      keys: ["QUANTIDADE TOTAL DE PARCELAS", "PARCELAS"],
+    },
+    { label: "Bandeira", keys: ["BANDEIRA"] },
+    { label: "Valor bruto", keys: ["VALOR BRUTO"] },
+    { label: "TID", keys: ["TID"] },
   ];
-  const REMOVER_SET = new Set(REMOVER);
 
   function normalizeHeader(val) {
     return String(val ?? "")
@@ -26,6 +24,38 @@
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
       .toUpperCase();
+  }
+
+  function formatExcelCell(val, primaryKey) {
+    if (val === undefined || val === null) return "";
+    if (
+      primaryKey === "DATA DA VENDA" &&
+      typeof val === "number" &&
+      Number.isFinite(val) &&
+      val > 25000 &&
+      val < 90000
+    ) {
+      const d = new Date(Math.round((Math.floor(val) - 25569) * 86400 * 1000));
+      if (!Number.isNaN(d.getTime())) {
+        const dd = String(d.getUTCDate()).padStart(2, "0");
+        const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+        const yyyy = d.getUTCFullYear();
+        return `${dd}/${mm}/${yyyy}`;
+      }
+    }
+    if (
+      primaryKey === "HORA DA VENDA" &&
+      typeof val === "number" &&
+      Number.isFinite(val) &&
+      val >= 0 &&
+      val < 1
+    ) {
+      const totalMinutes = Math.round(val * 24 * 60);
+      const hh = String(Math.floor(totalMinutes / 60) % 24).padStart(2, "0");
+      const mm = String(totalMinutes % 60).padStart(2, "0");
+      return `${hh}:${mm}`;
+    }
+    return val;
   }
 
   function parseCieloWorkbook(arrayBuffer) {
@@ -70,20 +100,33 @@
     const idxPedido = allHeadersNorm.indexOf("NUMERO DO PEDIDO");
     const idxTid = allHeadersNorm.indexOf("TID");
 
-    // Mantém apenas colunas relevantes até o TID (descarta colunas posteriores, vazias e da lista REMOVER)
-    const keptIndexes = [];
-    for (let i = 0; i < allHeaders.length; i++) {
-      const nome = allHeadersNorm[i];
-      if (!nome) continue;
-      if (idxTid >= 0 && i > idxTid) continue;
-      if (REMOVER_SET.has(nome)) continue;
-      if (nome === "NUMERO DO PEDIDO") continue;
-      keptIndexes.push(i);
+    // Seleciona EXCLUSIVAMENTE as 7 colunas definidas em COLUNAS_PERMITIDAS, na ordem fixa
+    const selectedCols = [];
+    COLUNAS_PERMITIDAS.forEach((spec) => {
+      let foundIdx = -1;
+      for (let k = 0; k < spec.keys.length; k++) {
+        const idx = allHeadersNorm.indexOf(spec.keys[k]);
+        if (idx >= 0) {
+          foundIdx = idx;
+          break;
+        }
+      }
+      if (foundIdx >= 0) {
+        selectedCols.push({
+          colIdx: foundIdx,
+          header: spec.label,
+          primaryKey: spec.keys[0],
+        });
+      }
+    });
+
+    if (selectedCols.length === 0) {
+      throw new Error("Nenhuma das colunas esperadas da Cielo foi encontrada na planilha.");
     }
 
-    const headers = keptIndexes.map((i) => allHeaders[i]);
-    const idxValorBrutoInKept = headers.findIndex(
-      (h) => normalizeHeader(h) === "VALOR BRUTO"
+    const headers = selectedCols.map((c) => c.header);
+    const idxValorBrutoInKept = selectedCols.findIndex(
+      (c) => c.primaryKey === "VALOR BRUTO"
     );
 
     let ignoredCount = 0;
@@ -106,10 +149,9 @@
         continue;
       }
 
-      const cells = keptIndexes.map((colIdx) => {
-        const val = r[colIdx];
-        return val === undefined || val === null ? "" : val;
-      });
+      const cells = selectedCols.map((col) =>
+        formatExcelCell(r[col.colIdx], col.primaryKey)
+      );
 
       let tid = idxTid >= 0 ? String(r[idxTid] ?? "").trim() : "";
       if (!tid) {
@@ -243,7 +285,7 @@
   }
 
   CieloApp.excel = {
-    REMOVER,
+    COLUNAS_PERMITIDAS,
     parseCieloWorkbook,
     exportBatchToExcel,
   };
