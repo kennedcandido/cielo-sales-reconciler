@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Conferência de Vendas Cielo — Front Desk</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("cielo_frontdesk_theme_v1");
+        var theme = saved === "dark" || saved === "light"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <div class="app-shell no-print">
+
+    <!-- Cabeçalho Principal -->
+    <header class="card header-card">
+      <div class="header-top">
+        <div class="brand-group">
+          <div class="brand-badge" aria-hidden="true">🧾</div>
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <h1>Conferência de Vendas Cielo</h1>
+              <span id="syncBadge" class="sync-pill sync-online" title="Status de sincronização">
+                <span class="sync-dot"></span>
+                <span id="syncText">Conectando...</span>
+              </span>
+            </div>
+            <p class="brand-sub">
+              Front Desk / Pré-Check-in · <span id="dayBadgeLabel">Vendas do dia</span>
+            </p>
+          </div>
+        </div>
+
+        <!-- Seletor de Turno + Tema -->
+        <div class="header-controls">
+          <div class="shift-toggle" role="group" aria-label="Seletor de Turno">
+            <span class="control-label">Turno:</span>
+            <button type="button" class="shift-btn" data-shift="Faturamento">Faturamento</button>
+            <button type="button" class="shift-btn" data-shift="Recepção">Recepção</button>
+          </div>
+          <button type="button" id="btnTheme" class="btn btn-secondary btn-theme" title="Alternar tema claro/escuro" aria-label="Alternar tema claro/escuro">
+            <span id="themeIcon" aria-hidden="true">🌙</span>
+            <span id="themeLabel">Escuro</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Barra de Ações -->
+      <div class="header-actions">
+        <div class="actions-left">
+          <input type="file" id="fileInput" accept=".xlsx,.xls" class="sr-only">
+          <button type="button" id="btnImport" class="btn btn-primary">
+            <span aria-hidden="true">📥</span>
+            <span id="btnImportLabel">Importar Planilha (.xlsx / .xls)</span>
+          </button>
+          <button type="button" id="btnRefresh" class="btn btn-ghost" title="Sincronizar agora">
+            <span aria-hidden="true">🔄</span>
+            <span>Atualizar</span>
+          </button>
+        </div>
+
+        <div class="actions-right">
+          <button type="button" id="btnPrint" class="btn btn-secondary">
+            <span aria-hidden="true">🖨️</span>
+            <span>Imprimir Relatório</span>
+          </button>
+          <button type="button" id="btnExcel" class="btn btn-success">
+            <span aria-hidden="true">📊</span>
+            <span>Exportar Excel</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Banner de Resumo da Mesclagem por TID -->
+    <section id="mergeBanner" class="card merge-banner hidden" aria-live="polite">
+      <div class="merge-banner-body">
+        <div class="merge-banner-top">
+          <span class="merge-tag">Mesclagem por TID concluída</span>
+          <span id="mergeFileMeta" class="muted-text"></span>
+        </div>
+        <div id="mergeStats" class="merge-stats"></div>
+      </div>
+      <button type="button" id="btnCloseMergeBanner" class="btn btn-ghost btn-sm">Fechar</button>
+    </section>
+
+    <!-- Cards de Totais em Tempo Real -->
+    <section class="kpi-grid" aria-label="Totais em tempo real">
+      <!-- Valor Bruto Total -->
+      <article class="card kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-label">Valor Bruto Total</span>
+          <span id="kpiTotalCount" class="kpi-meta tabular-nums">0 vendas</span>
+        </div>
+        <div id="kpiTotalValue" class="kpi-value tabular-nums">R$ 0,00</div>
+        <div class="kpi-foot">
+          <span id="kpiDayInfo">Vendas do dia</span>
+          <span id="kpiIgnoredInfo" class="tabular-nums"></span>
+        </div>
+      </article>
+
+      <!-- Total Lançado -->
+      <article class="card kpi-card kpi-success">
+        <div class="kpi-head">
+          <span class="kpi-label">Total Lançado</span>
+          <span id="kpiDoneCount" class="kpi-meta tabular-nums">0 / 0 (0%)</span>
+        </div>
+        <div id="kpiDoneValue" class="kpi-value tabular-nums">R$ 0,00</div>
+        <div class="kpi-progress-wrap">
+          <div class="progress-track">
+            <div id="kpiProgressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="kpiShiftSplit" class="kpi-foot tabular-nums">
+            <span>Faturamento: <strong>0</strong></span>
+            <span>Recepção: <strong>0</strong></span>
+          </div>
+        </div>
+      </article>
+
+      <!-- Total Pendente -->
+      <article class="card kpi-card kpi-warning">
+        <div class="kpi-head">
+          <span class="kpi-label">Total Pendente</span>
+          <span id="kpiPendingCount" class="kpi-meta tabular-nums">0 pendentes</span>
+        </div>
+        <div id="kpiPendingValue" class="kpi-value tabular-nums">R$ 0,00</div>
+        <div class="kpi-foot">
+          <span>Lançando como: <strong id="activeShiftInline">Faturamento</strong></span>
+        </div>
+      </article>
+    </section>
+
+    <!-- Área da Tabela + Filtros + Busca -->
+    <section class="card table-card">
+      <div class="toolbar">
+        <div class="filter-pills" role="tablist" aria-label="Filtro por status">
+          <button type="button" class="filter-btn active" data-filter="all">
+            Todos <span id="cntAll" class="pill-count tabular-nums">0</span>
+          </button>
+          <button type="button" class="filter-btn" data-filter="pending">
+            Pendentes <span id="cntPending" class="pill-count tabular-nums">0</span>
+          </button>
+          <button type="button" class="filter-btn" data-filter="done">
+            Lançados <span id="cntDone" class="pill-count tabular-nums">0</span>
+          </button>
+        </div>
+
+        <div class="search-wrap">
+          <span class="search-icon" aria-hidden="true">🔍</span>
+          <input
+            type="search"
+            id="searchInput"
+            class="search-input"
+            placeholder="Buscar TID, valor, bandeira, turno..."
+            autocomplete="off"
+          >
+        </div>
+      </div>
+
+      <div class="hint-bar">
+        <span>💡 Clique em qualquer célula para copiar com 1 clique · Marque o checkbox à esquerda ao lançar no sistema.</span>
+        <span id="visibleRowsNote" class="tabular-nums"></span>
+      </div>
+
+      <!-- Estado vazio -->
+      <div id="emptyState" class="empty-state">
+        <div class="empty-icon" aria-hidden="true">📂</div>
+        <h2>Nenhuma venda importada hoje</h2>
+        <p>Importe o relatório da Cielo (<code>.xlsx</code> ou <code>.xls</code>) para iniciar a conferência do dia.</p>
+        <p class="empty-note">Novos uploads no mesmo dia mesclam automaticamente pelo <strong>TID</strong>, preservando tudo o que já foi lançado.</p>
+        <button type="button" id="btnEmptyImport" class="btn btn-primary">
+          <span aria-hidden="true">📥</span>
+          <span>Importar Planilha Cielo</span>
+        </button>
+      </div>
+
+      <!-- Tabela -->
+      <div id="tableWrap" class="table-wrap hidden">
+        <table id="salesTable" class="sales-table">
+          <thead id="tableHead"></thead>
+          <tbody id="tableBody"></tbody>
+        </table>
+      </div>
+
+      <!-- Rodapé de auditoria das importações do dia -->
+      <div id="importLogBar" class="import-log-bar hidden"></div>
+    </section>
+  </div>
+
+  <!-- Toast de Feedback -->
+  <div id="toast" class="toast hidden no-print" role="status" aria-live="polite">
+    <span id="toastIcon">✓</span>
+    <span id="toastText">Copiado!</span>
+  </div>
+
+  <!-- Área Exclusiva de Impressão A4 Paisagem (somente Lançados) -->
+  <section id="printSection" class="print-only" aria-hidden="true">
+    <div class="print-header">
+      <div class="ph-top">
+        <div class="ph-title">
+          <div class="ph-badge">🧾</div>
+          <div>
+            <h2>Relatório de Vendas Lançadas</h2>
+            <div class="ph-org">Front Desk — Conferência de Vendas</div>
+            <div class="print-meta" id="printMeta"></div>
+          </div>
+        </div>
+        <div class="ph-total-box">
+          <span class="ph-total-label">Valor Total Lançado</span>
+          <span class="print-total" id="printTotal">R$ 0,00</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="print-table-wrap">
+      <table id="printTable" class="print-table">
+        <thead id="printTableHead"></thead>
+        <tbody id="printTableBody"></tbody>
+      </table>
+    </div>
+
+    <div class="print-footer">
+      Cielo Sales Reconciler · Relatório gerado automaticamente pelo sistema de conferência
+    </div>
+  </section>
+
+  <!-- Scripts locais (zero CDN) -->
+  <script src="vendor/xlsx.full.min.js"></script>
+  <script src="js/utils.js"></script>
+  <script src="js/excel.js"></script>
+  <script src="js/store.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
