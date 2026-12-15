@@ -1,0 +1,238 @@
+(function (global) {
+  "use strict";
+
+  const CieloApp = (global.CieloApp = global.CieloApp || {});
+
+  // Colunas administrativas/redundantes removidas do relatório Cielo
+  const REMOVER = [
+    "ESTABELECIMENTO",
+    "CPF",
+    "CPF/CNPJ DO ESTABELECIMENTO",
+    "NUMERO DA MAQUINA",
+    "NÚMERO DA MÁQUINA",
+    "NSU/DOC",
+    "CÓDIGO DE AUTORIZAÇÃO",
+    "CODIGO DE AUTORIZAÇÃO",
+    "NÚMERO DO CARTÃO",
+    "NUMERO DO CARTÃO",
+    "MOTIVO",
+    "STATUS DA VENDA",
+    "CANAL DA VENDA",
+    "TIPO DE CAPTURA",
+  ];
+
+  function parseCieloWorkbook(arrayBuffer) {
+    const utils = CieloApp.utils;
+    if (typeof global.XLSX === "undefined") {
+      throw new Error("Biblioteca XLSX local não carregada.");
+    }
+
+    const wb = global.XLSX.read(new Uint8Array(arrayBuffer), { type: "array" });
+    if (!wb.SheetNames || wb.SheetNames.length === 0) {
+      throw new Error("A planilha não possui abas válidas.");
+    }
+
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const rawRows = global.XLSX.utils.sheet_to_json(ws, { header: 1 });
+
+    let headerRow = -1;
+    for (let i = 0; i < rawRows.length; i++) {
+      const row = rawRows[i];
+      if (!Array.isArray(row)) continue;
+      const txt = row.join("|").toUpperCase();
+      if (txt.includes("NÚMERO DO PEDIDO") || txt.includes("NUMERO DO PEDIDO")) {
+        headerRow = i;
+        break;
+      }
+    }
+
+    if (headerRow < 0) {
+      throw new Error("Cabeçalho 'Número do pedido' não encontrado na planilha.");
+    }
+
+    const allHeaders = rawRows[headerRow].map((v) => String(v ?? "").trim());
+    const dataRows = rawRows.slice(headerRow + 1);
+
+    const idxPedido = allHeaders.findIndex((h) => {
+      const up = h.toUpperCase();
+      return up === "NÚMERO DO PEDIDO" || up === "NUMERO DO PEDIDO";
+    });
+    const idxTid = allHeaders.findIndex((h) => h.toUpperCase() === "TID");
+
+    // Mantém apenas colunas relevantes até o TID (descarta colunas posteriores e da lista REMOVER)
+    const keptIndexes = [];
+    for (let i = 0; i < allHeaders.length; i++) {
+      const nome = allHeaders[i].toUpperCase();
+      if (idxTid >= 0 && i > idxTid) continue;
+      if (REMOVER.includes(nome)) continue;
+      if (nome === "NÚMERO DO PEDIDO" || nome === "NUMERO DO PEDIDO") continue;
+      keptIndexes.push(i);
+    }
+
+    const headers = keptIndexes.map((i) => allHeaders[i]);
+    const idxValorBrutoInKept = headers.findIndex(
+      (h) => h.toUpperCase() === "VALOR BRUTO"
+    );
+
+    let ignoredCount = 0;
+    const rows = [];
+    const fallbackCounter = Object.create(null);
+
+    for (let rIdx = 0; rIdx < dataRows.length; rIdx++) {
+      const r = dataRows[rIdx];
+      if (!Array.isArray(r)) continue;
+
+      // Ignora linhas completamente vazias
+      const hasAnyValue = r.some(
+        (v) => v !== undefined && v !== null && String(v).trim() !== ""
+      );
+      if (!hasAnyValue) continue;
+
+      const pedido = idxPedido >= 0 ? String(r[idxPedido] ?? "").trim() : "";
+      if (pedido.startsWith("res") || pedido.startsWith("PAY")) {
+        ignoredCount++;
+        continue;
+      }
+
+      const cells = keptIndexes.map((colIdx) => {
+        const val = r[colIdx];
+        return val === undefined || val === null ? "" : val;
+      });
+
+      let tid = idxTid >= 0 ? String(r[idxTid] ?? "").trim() : "";
+      if (!tid) {
+        const sig = cells.map((c) => String(c)).join("|");
+        const baseHash = utils.hashString(sig);
+        fallbackCounter[baseHash] = (fallbackCounter[baseHash] || 0) + 1;
+        tid = `SEM_TID_${baseHash}_${fallbackCounter[baseHash]}`;
+      }
+
+      let valorBruto = 0;
+      if (idxValorBrutoInKept >= 0) {
+        const parsed = utils.parseValorBR(cells[idxValorBrutoInKept]);
+        if (Number.isFinite(parsed)) {
+          valorBruto = Math.round(parsed * 100) / 100;
+        }
+      }
+
+      rows.push({
+        tid,
+        cells,
+        valor_bruto: valorBruto,
+      });
+    }
+
+    return {
+      headers,
+      rows,
+      ignoredCount,
+    };
+  }
+
+  function exportBatchToExcel(batch) {
+    const utils = CieloApp.utils;
+    if (typeof global.XLSX === "undefined") {
+      throw new Error("Biblioteca XLSX local não carregada.");
+    }
+    if (!batch || !Array.isArray(batch.rows) || batch.rows.length === 0) {
+      throw new Error("Importe uma planilha antes de exportar.");
+    }
+
+    const baseHeaders = batch.headers || [];
+    const idxValor = baseHeaders.findIndex(
+      (h) => String(h || "").trim().toUpperCase() === "VALOR BRUTO"
+    );
+
+    const exportHeaders = [...baseHeaders, "Status", "Turno", "Lançado em"];
+    const aoa = [exportHeaders];
+
+    let totalGeral = 0;
+    let totalLancado = 0;
+    let totalPendente = 0;
+    let qtdLancada = 0;
+    let qtdPendente = 0;
+
+    batch.rows.forEach((row) => {
+      const isDone = row.status === "lancado";
+      const line = baseHeaders.map((_, colIdx) => {
+        const raw = row.cells && colIdx < row.cells.length ? row.cells[colIdx] : "";
+        if (colIdx === idxValor) {
+          const n = utils.parseValorBR(raw);
+          if (Number.isFinite(n)) {
+            totalGeral += n;
+            if (isDone) totalLancado += n;
+            else totalPendente += n;
+            return n;
+          }
+        }
+        return raw;
+      });
+
+      line.push(isDone ? "Lançado" : "Pendente");
+      line.push(isDone && row.turno ? row.turno : "");
+      line.push(isDone && row.lancado_em ? utils.formatDateTimeBR(row.lancado_em) : "");
+
+      if (isDone) qtdLancada++;
+      else qtdPendente++;
+
+      aoa.push(line);
+    });
+
+    if (idxValor >= 0) {
+      const emptyRow = () => new Array(exportHeaders.length).fill("");
+
+      const rTotal = emptyRow();
+      rTotal[0] = "TOTAL GERAL";
+      rTotal[idxValor] = Math.round(totalGeral * 100) / 100;
+
+      const rDone = emptyRow();
+      rDone[0] = `TOTAL LANÇADO (${qtdLancada})`;
+      rDone[idxValor] = Math.round(totalLancado * 100) / 100;
+
+      const rPending = emptyRow();
+      rPending[0] = `TOTAL PENDENTE (${qtdPendente})`;
+      rPending[idxValor] = Math.round(totalPendente * 100) / 100;
+
+      aoa.push([], rTotal, rDone, rPending);
+    }
+
+    const ws = global.XLSX.utils.aoa_to_sheet(aoa);
+
+    if (idxValor >= 0) {
+      for (let r = 1; r < aoa.length; r++) {
+        const ref = global.XLSX.utils.encode_cell({ r, c: idxValor });
+        if (ws[ref] && ws[ref].t === "n") {
+          ws[ref].z = "#,##0.00";
+        }
+      }
+    }
+
+    ws["!cols"] = exportHeaders.map((h, c) => {
+      let width = String(h).length;
+      aoa.forEach((l) => {
+        const v = l[c];
+        if (v !== undefined && v !== null) {
+          width = Math.max(width, String(v).length);
+        }
+      });
+      return { wch: Math.min(width + 3, 42) };
+    });
+
+    const wb = global.XLSX.utils.book_new();
+    global.XLSX.utils.book_append_sheet(wb, ws, "Vendas");
+
+    const now = new Date();
+    const hhmm =
+      String(now.getHours()).padStart(2, "0") +
+      String(now.getMinutes()).padStart(2, "0");
+    const datePart = batch.date || utils.todayISODate();
+
+    global.XLSX.writeFile(wb, `Relatorio_Vendas_${datePart}_${hhmm}.xlsx`);
+  }
+
+  CieloApp.excel = {
+    REMOVER,
+    parseCieloWorkbook,
+    exportBatchToExcel,
+  };
+})(window);
