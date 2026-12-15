@@ -33,13 +33,13 @@
     }
 
     const ws = wb.Sheets[wb.SheetNames[0]];
-    const rawRows = global.XLSX.utils.sheet_to_json(ws, { header: 1 });
+    const rawRows = global.XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
 
     let headerRow = -1;
     for (let i = 0; i < rawRows.length; i++) {
       const row = rawRows[i];
       if (!Array.isArray(row)) continue;
-      const txt = row.join("|").toUpperCase();
+      const txt = Array.from(row, (v) => String(v ?? "")).join("|").toUpperCase();
       if (txt.includes("NÚMERO DO PEDIDO") || txt.includes("NUMERO DO PEDIDO")) {
         headerRow = i;
         break;
@@ -50,28 +50,34 @@
       throw new Error("Cabeçalho 'Número do pedido' não encontrado na planilha.");
     }
 
-    const allHeaders = rawRows[headerRow].map((v) => String(v ?? "").trim());
+    const allHeaders = Array.from(rawRows[headerRow], (v) => String(v ?? "").trim());
     const dataRows = rawRows.slice(headerRow + 1);
 
     const idxPedido = allHeaders.findIndex((h) => {
-      const up = h.toUpperCase();
+      const up = String(h ?? "").toUpperCase();
       return up === "NÚMERO DO PEDIDO" || up === "NUMERO DO PEDIDO";
     });
-    const idxTid = allHeaders.findIndex((h) => h.toUpperCase() === "TID");
+    const idxTid = allHeaders.findIndex((h) => String(h ?? "").toUpperCase() === "TID");
 
     // Mantém apenas colunas relevantes até o TID (descarta colunas posteriores e da lista REMOVER)
     const keptIndexes = [];
     for (let i = 0; i < allHeaders.length; i++) {
-      const nome = allHeaders[i].toUpperCase();
+      const nome = String(allHeaders[i] ?? "").toUpperCase();
       if (idxTid >= 0 && i > idxTid) continue;
       if (REMOVER.includes(nome)) continue;
       if (nome === "NÚMERO DO PEDIDO" || nome === "NUMERO DO PEDIDO") continue;
+      if (!nome) {
+        const colHasData = dataRows.some(
+          (r) => Array.isArray(r) && String(r[i] ?? "").trim() !== ""
+        );
+        if (!colHasData) continue;
+      }
       keptIndexes.push(i);
     }
 
     const headers = keptIndexes.map((i) => allHeaders[i]);
     const idxValorBrutoInKept = headers.findIndex(
-      (h) => h.toUpperCase() === "VALOR BRUTO"
+      (h) => String(h ?? "").toUpperCase() === "VALOR BRUTO"
     );
 
     let ignoredCount = 0;
