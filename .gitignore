@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+
+# Dados locais, banco SQLite e logs (nunca versionar dados reais)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.*
+
+# Planilhas reais da Cielo (exceto arquivos fictícios de demonstração)
+*.xlsx
+*.xls
+!examples/*.xlsx
+
+# Sistema operacional / editores
+.DS_Store
+Thumbs.db
