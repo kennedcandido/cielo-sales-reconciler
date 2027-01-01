@@ -52,13 +52,21 @@ $PythonExe = $PythonCmd.Source
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 
+# Menor privilegio (NTFS ACL): LOCAL SERVICE tem leitura no codigo e escrita APENAS em data\
+# Remove acesso amplo de Users na pasta data\ (protege shift_config.json e cielo.db)
+& icacls $ProjectRoot /grant "NT AUTHORITY\LOCAL SERVICE:(OI)(CI)RX" /T /Q | Out-Null
+& icacls $DataDir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\LOCAL SERVICE:(OI)(CI)M" /Q | Out-Null
+
 # Remove tarefa antiga se existir
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
 }
 
-$Arguments = "`"$ServerScript`" --host 0.0.0.0 --port $Port --data-dir `"$DataDir`" --log-file `"$LogFile`""
+# Se houver Proxy Reverso (IIS/Nginx/Traefik), escuta apenas em 127.0.0.1 para exigir acesso via HTTPS do proxy
+$BindHost = if (-not [string]::IsNullOrWhiteSpace($TrustProxy)) { "127.0.0.1" } else { "0.0.0.0" }
+
+$Arguments = "`"$ServerScript`" --host $BindHost --port $Port --data-dir `"$DataDir`" --log-file `"$LogFile`""
 if (-not [string]::IsNullOrWhiteSpace($TrustProxy)) {
     $Arguments = "$Arguments --trust-proxy `"$TrustProxy`""
 }
@@ -71,11 +79,11 @@ $Action = New-ScheduledTaskAction `
 # Sobe automaticamente ao ligar o Windows (antes mesmo de qualquer login)
 $Trigger = New-ScheduledTaskTrigger -AtStartup
 
-# Executa como SYSTEM com privilegio padrao, independente de usuario logado
+# Executa como LOCAL SERVICE com privilegio minimo (Least Privilege), sem direitos de Administrador/SYSTEM
 $Principal = New-ScheduledTaskPrincipal `
-    -UserId "NT AUTHORITY\SYSTEM" `
+    -UserId "NT AUTHORITY\LOCAL SERVICE" `
     -LogonType ServiceAccount `
-    -RunLevel Highest
+    -RunLevel Limited
 
 # Auto-recuperacao: sem limite de tempo de execucao + reinicia a cada 1 min se falhar + roda mesmo na bateria/nobreak
 $Settings = New-ScheduledTaskSettingsSet `
@@ -95,16 +103,18 @@ Register-ScheduledTask `
     -Settings $Settings `
     -Description "Servidor interno de Conferencia de Vendas Cielo (Front Desk / Pre-Check-in)." | Out-Null
 
-# Regra de Firewall apenas para rede interna (Private e Domain; bloqueado em Public)
+# Regra de Firewall apenas para rede interna (quando sem proxy reverso; com proxy, escuta apenas em 127.0.0.1)
 $RuleName = "Cielo Front Desk (Porta $Port - Rede Interna)"
 Remove-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue
-New-NetFirewallRule `
-    -DisplayName $RuleName `
-    -Direction Inbound `
-    -Protocol TCP `
-    -LocalPort $Port `
-    -Profile Private,Domain `
-    -Action Allow | Out-Null
+if ($BindHost -ne "127.0.0.1") {
+    New-NetFirewallRule `
+        -DisplayName $RuleName `
+        -Direction Inbound `
+        -Protocol TCP `
+        -LocalPort $Port `
+        -Profile Private,Domain `
+        -Action Allow | Out-Null
+}
 
 # Inicia imediatamente agora
 Start-ScheduledTask -TaskName $TaskName

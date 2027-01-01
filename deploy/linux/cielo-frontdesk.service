@@ -16,5 +16,13 @@ RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=10
 
+# Hardening (Menor Privilegio / Sandboxing)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/cielo/data
+UMask=0077
+
 [Install]
 WantedBy=multi-user.target
