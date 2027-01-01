@@ -183,6 +183,15 @@
     };
   }
 
+  function sanitizeExcelCell(val) {
+    if (typeof val !== "string") return val;
+    // Mitiga Formula Injection (CSV/Excel Injection) em planilhas exportadas
+    if (/^[\t\r\n]*[=+\-@]/.test(val)) {
+      return "'" + val;
+    }
+    return val;
+  }
+
   function exportBatchToExcel(batch) {
     const utils = CieloApp.utils;
     if (typeof global.XLSX === "undefined") {
@@ -197,7 +206,9 @@
       (h) => String(h || "").trim().toUpperCase() === "VALOR BRUTO"
     );
 
-    const exportHeaders = [...baseHeaders, "Status", "Turno", "Lançado por", "Lançado em"];
+    const exportHeaders = [...baseHeaders, "Status", "Turno", "Lançado por", "Lançado em"].map(
+      sanitizeExcelCell
+    );
     const aoa = [exportHeaders];
 
     let totalGeral = 0;
@@ -219,12 +230,12 @@
             return n;
           }
         }
-        return raw;
+        return sanitizeExcelCell(raw);
       });
 
       line.push(isDone ? "Lançado" : "Pendente");
-      line.push(isDone && row.turno ? row.turno : "");
-      line.push(isDone ? (row.lancado_por || row.turno || "") : "");
+      line.push(sanitizeExcelCell(isDone && row.turno ? row.turno : ""));
+      line.push(sanitizeExcelCell(isDone ? (row.lancado_por || row.turno || "") : ""));
       line.push(isDone && row.lancado_em ? utils.formatDateTimeBR(row.lancado_em) : "");
 
       if (isDone) qtdLancada++;

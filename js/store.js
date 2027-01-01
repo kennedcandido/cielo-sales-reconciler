@@ -4,25 +4,7 @@
   const CieloApp = (global.CieloApp = global.CieloApp || {});
   const LOCAL_STORAGE_KEY = "cielo_frontdesk_today_v2";
   const LOCAL_HISTORY_KEY = "cielo_frontdesk_history_v1";
-  const SHIFT_TOKEN_KEY = "cielo_shift_token_v1";
   const DEFAULT_RESET_HOUR = 6;
-
-  function getStoredToken() {
-    try {
-      return sessionStorage.getItem(SHIFT_TOKEN_KEY) || "";
-    } catch (_) {
-      return "";
-    }
-  }
-
-  function setStoredToken(token) {
-    try {
-      if (token) sessionStorage.setItem(SHIFT_TOKEN_KEY, token);
-      else sessionStorage.removeItem(SHIFT_TOKEN_KEY);
-    } catch (_) {
-      // ignora erro de storage
-    }
-  }
 
   function normHeader(name) {
     return String(name || "")
@@ -77,12 +59,8 @@
   // ---- Adaptador HTTP (Backend Python SQLite WAL) ----
   function createApiStore() {
     async function requestJson(url, options) {
-      const opts = Object.assign({}, options || {});
-      const headers = Object.assign({}, opts.headers || {});
-      const token = getStoredToken();
-      if (token) {
-        headers["X-Shift-Token"] = token;
-      }
+      const opts = Object.assign({ credentials: "same-origin" }, options || {});
+      const headers = Object.assign({ "X-Requested-With": "CieloApp" }, opts.headers || {});
       opts.headers = headers;
 
       const res = await fetch(url, opts);
@@ -97,25 +75,19 @@
 
     return {
       mode: "api",
-      getShiftToken: getStoredToken,
-      setShiftToken: setStoredToken,
       async getShiftContext() {
         return requestJson("/api/shift/context");
       },
       async unlockShift(pin, action) {
         const body = action ? { pin, action } : { pin };
-        const res = await requestJson("/api/shift/unlock", {
+        return requestJson("/api/shift/unlock", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
-        if (res.token) setStoredToken(res.token);
-        return res;
       },
       async lockShift() {
-        const res = await requestJson("/api/shift/lock", { method: "POST" });
-        setStoredToken("");
-        return res;
+        return requestJson("/api/shift/lock", { method: "POST" });
       },
       async listStations() {
         return requestJson("/api/stations");
@@ -675,15 +647,10 @@
   }
 
   async function initStore() {
+    // Em modo servidor (HTTP/HTTPS), nunca faz fallback silencioso para localStorage
+    // para evitar gravar dados financeiros de vendas no disco local do computador cliente.
     if (global.location.protocol === "http:" || global.location.protocol === "https:") {
-      try {
-        const res = await fetch("/api/health", { cache: "no-store" });
-        if (res.ok) {
-          return createApiStore();
-        }
-      } catch (_) {
-        // Fallback local
-      }
+      return createApiStore();
     }
     return createLocalStorageStore();
   }
