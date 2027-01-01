@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -26,6 +27,77 @@ WRITABLE_SHIFTS = ("Faturamento", "Recepção")
 VALID_UNLOCK_ACTIONS = {"faturamento", "recepcao", "leitura", "supervisor", "admin"}
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SECONDS = 30
+LOCKOUT_BACKOFF_STEPS = (30, 120, 600)  # 30s -> 2min -> 10min
+SCRYPT_N = 16384
+SCRYPT_R = 8
+SCRYPT_P = 1
+SCRYPT_DKLEN = 32
+
+audit_logger = logging.getLogger("cielo.audit")
+
+
+def is_hashed_pin(stored: str) -> bool:
+    s = str(stored or "").strip()
+    return s.startswith("scrypt$") or s.startswith("pbkdf2_sha256$")
+
+
+def hash_pin(pin: str) -> str:
+    pin_clean = str(pin or "").strip()
+    if not pin_clean:
+        return ""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        pin_clean.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        dklen=SCRYPT_DKLEN,
+    )
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def verify_pin(pin: str, stored: str) -> bool:
+    pin_clean = str(pin or "").strip()
+    stored_clean = str(stored or "").strip()
+    if not pin_clean or not stored_clean:
+        return False
+
+    if stored_clean.startswith("scrypt$"):
+        parts = stored_clean.split("$")
+        if len(parts) != 3:
+            return False
+        try:
+            salt = bytes.fromhex(parts[1])
+            expected = bytes.fromhex(parts[2])
+        except ValueError:
+            return False
+        actual = hashlib.scrypt(
+            pin_clean.encode("utf-8"),
+            salt=salt,
+            n=SCRYPT_N,
+            r=SCRYPT_R,
+            p=SCRYPT_P,
+            dklen=len(expected),
+        )
+        return hmac.compare_digest(actual, expected)
+
+    if stored_clean.startswith("pbkdf2_sha256$"):
+        parts = stored_clean.split("$")
+        if len(parts) != 4:
+            return False
+        try:
+            iters = int(parts[1])
+            salt = bytes.fromhex(parts[2])
+            expected = bytes.fromhex(parts[3])
+        except ValueError:
+            return False
+        if iters < 10_000:
+            return False
+        actual = hashlib.pbkdf2_hmac("sha256", pin_clean.encode("utf-8"), salt, iters, dklen=len(expected))
+        return hmac.compare_digest(actual, expected)
+
+    return hmac.compare_digest(pin_clean, stored_clean)
 
 
 def _normalize_ip(ip_raw: str) -> str:
@@ -74,24 +146,63 @@ class ShiftAuthManager:
         self._secret = secrets.token_bytes(32)
         # Active tokens: token_str -> {ip, role, active_shift, expires_at}
         self._sessions: dict[str, dict[str, Any]] = {}
-        # Simple brute-force tracker: ip -> {count, locked_until, last_attempt}
+        # Simple brute-force tracker: ip -> {count, strikes, locked_until, last_attempt}
         self._failures: dict[str, dict[str, float]] = {}
         self._config: dict[str, Any] = _default_config()
+        self._config_error: str | None = None
         self.reload()
+
+    def _fail_closed_config(self) -> dict[str, Any]:
+        cfg = _default_config()
+        cfg["enabled"] = True
+        cfg["localhost_default_shift"] = None
+        return cfg
 
     def reload(self) -> None:
         with self._lock:
+            self._config_error = None
             if not self.config_path.is_file():
                 self._config = _default_config()
                 return
             try:
                 raw = json.loads(self.config_path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
-                    self._config = _default_config()
-                    return
-                self._config = self._normalize_config(raw)
-            except (OSError, json.JSONDecodeError):
-                self._config = _default_config()
+                    raise ValueError("shift_config.json deve conter um objeto JSON na raiz.")
+                cfg = self._normalize_config(raw)
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                # Fail-Closed: never silently drop into open mode when shift_config.json exists but is corrupt!
+                self._config_error = str(exc)
+                self._config = self._fail_closed_config()
+                audit_logger.error(
+                    "AUDIT | event=config_fail_closed path=%s error=%s",
+                    self.config_path,
+                    self._config_error,
+                )
+                return
+
+            # Auto-upgrade any legacy plaintext PINs to salted scrypt hashes on disk
+            migrated = 0
+            pins = cfg.get("pins", {})
+            for role_key, pin_val in list(pins.items()):
+                if pin_val and not is_hashed_pin(pin_val):
+                    pins[role_key] = hash_pin(pin_val)
+                    migrated += 1
+
+            self._config = cfg
+            if migrated > 0:
+                try:
+                    self._save_config_unlocked()
+                    audit_logger.warning(
+                        "AUDIT | event=config_migrated_hashes count=%d path=%s",
+                        migrated,
+                        self.config_path,
+                    )
+                except OSError as exc:
+                    audit_logger.warning(
+                        "AUDIT | event=config_migrate_save_failed count=%d error=%s",
+                        migrated,
+                        exc,
+                    )
 
     def _normalize_config(self, raw: dict[str, Any]) -> dict[str, Any]:
         cfg = _default_config()
@@ -133,7 +244,7 @@ class ShiftAuthManager:
                 ip = _normalize_ip(entry.get("ip", ""))
                 shift = str(entry.get("shift", "")).strip()
                 label = str(entry.get("label", "")).strip()[:80]
-                if not ip or not shift or ip in seen_ips:
+                if not ip or shift not in VALID_SHIFTS or ip in seen_ips:
                     continue
                 seen_ips.add(ip)
                 stations.append({"ip": ip, "shift": shift, "label": label})
@@ -163,6 +274,10 @@ class ShiftAuthManager:
                 json.dump(self._config, tmp_file, ensure_ascii=False, indent=2)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
             os.replace(tmp_name, self.config_path)
         except Exception:
             if os.path.exists(tmp_name):
@@ -208,10 +323,18 @@ class ShiftAuthManager:
             self._sessions.pop(tok, None)
 
         stale_failure_ttl = LOCKOUT_SECONDS * 20
+        strike_reset_ttl = 3600.0
         expired_ips = [
             ip
             for ip, rec in self._failures.items()
-            if (rec.get("locked_until", 0.0) > 0.0 and rec["locked_until"] <= now)
+            if (
+                rec.get("locked_until", 0.0) > 0.0
+                and rec["locked_until"] <= now
+                and (
+                    int(rec.get("strikes", 0)) == 0
+                    or (now - rec.get("last_attempt", 0.0)) >= strike_reset_ttl
+                )
+            )
             or (
                 rec.get("locked_until", 0.0) <= 0.0
                 and rec.get("last_attempt", 0.0) > 0.0
@@ -344,6 +467,11 @@ class ShiftAuthManager:
                 ),
             }
 
+    @property
+    def session_ttl_seconds(self) -> int:
+        with self._lock:
+            return int(float(self._config.get("session_ttl_hours", 8)) * 3600)
+
     def require_authorized_read(
         self,
         client_ip_raw: str,
@@ -352,6 +480,11 @@ class ShiftAuthManager:
         """Ensure the requesting workstation is registered (or has Admin override) before serving any data."""
         ctx = self.get_context(client_ip_raw, token)
         if ctx["enabled"] and not ctx["authorized"]:
+            audit_logger.warning(
+                "AUDIT | event=unauthorized_read ip=%s role=%s",
+                ctx["client_ip"],
+                ctx["role"],
+            )
             raise PermissionError(
                 "Computador não cadastrado. Solicite a um Supervisor ou Admin para autorizar esta estação."
             )
@@ -384,6 +517,11 @@ class ShiftAuthManager:
             fail_rec = self._failures.get(client_ip)
             if fail_rec and fail_rec["locked_until"] > now_ts:
                 wait_sec = int(fail_rec["locked_until"] - now_ts) + 1
+                audit_logger.warning(
+                    "AUDIT | event=unlock_blocked ip=%s wait_sec=%d",
+                    client_ip,
+                    wait_sec,
+                )
                 raise RuntimeError(
                     f"Muitas tentativas incorretas. Aguarde {wait_sec}s para tentar novamente."
                 )
@@ -394,35 +532,59 @@ class ShiftAuthManager:
             if not action_norm or action_norm == "auto":
                 for candidate in ("admin", "supervisor", "faturamento", "recepcao", "leitura"):
                     expected = str(pins.get(candidate, "") or "").strip()
-                    if expected and pin_str and hmac.compare_digest(pin_str, expected):
+                    if expected and pin_str and verify_pin(pin_str, expected):
                         effective_action = candidate
                         break
             else:
                 expected = str(pins.get(action_norm, "") or "").strip()
                 if not expected:
                     raise PermissionError(f"PIN para '{action_norm}' não está configurado no servidor.")
-                if pin_str and hmac.compare_digest(pin_str, expected):
+                if pin_str and verify_pin(pin_str, expected):
                     effective_action = action_norm
 
             if effective_action is None:
-                cur_count = int(fail_rec["count"]) + 1 if fail_rec else 1
-                locked_until = now_ts + LOCKOUT_SECONDS if cur_count >= MAX_FAILED_ATTEMPTS else 0.0
+                cur_count = int(fail_rec.get("count", 0)) + 1 if fail_rec else 1
+                cur_strikes = int(fail_rec.get("strikes", 0)) if fail_rec else 0
                 if cur_count >= MAX_FAILED_ATTEMPTS:
+                    next_strikes = cur_strikes + 1
+                    lock_duration = LOCKOUT_BACKOFF_STEPS[
+                        min(next_strikes - 1, len(LOCKOUT_BACKOFF_STEPS) - 1)
+                    ]
+                    locked_until = now_ts + lock_duration
                     self._failures[client_ip] = {
                         "count": 0,
+                        "strikes": next_strikes,
                         "locked_until": locked_until,
                         "last_attempt": now_ts,
                     }
+                    audit_logger.warning(
+                        "AUDIT | event=unlock_locked ip=%s strikes=%d duration_sec=%d",
+                        client_ip,
+                        next_strikes,
+                        lock_duration,
+                    )
                 else:
                     self._failures[client_ip] = {
                         "count": cur_count,
+                        "strikes": cur_strikes,
                         "locked_until": 0.0,
                         "last_attempt": now_ts,
                     }
+                    audit_logger.warning(
+                        "AUDIT | event=unlock_failed ip=%s attempt=%d/%d",
+                        client_ip,
+                        cur_count,
+                        MAX_FAILED_ATTEMPTS,
+                    )
                 raise PermissionError("PIN incorreto.")
 
             default_shift = self._station_default_shift_unlocked(client_ip)
             if default_shift is None and effective_action not in ("supervisor", "admin"):
+                audit_logger.warning(
+                    "AUDIT | event=unlock_rejected_unregistered ip=%s matched=%s",
+                    client_ip,
+                    effective_action,
+                )
                 raise PermissionError(
                     "Este computador não está cadastrado. Somente o PIN de Supervisor ou Admin pode autorizar."
                 )
@@ -469,6 +631,13 @@ class ShiftAuthManager:
             }
 
             ctx = self.get_context(client_ip, token)
+            audit_logger.info(
+                "AUDIT | event=unlock_success ip=%s matched=%s role=%s shift=%s",
+                client_ip,
+                effective_action,
+                new_role,
+                new_shift,
+            )
             return {"token": token, "matched": effective_action, "context": ctx}
 
     def lock(self, client_ip_raw: str, token: str | None) -> dict[str, Any]:
@@ -476,6 +645,7 @@ class ShiftAuthManager:
         with self._lock:
             if token:
                 self._sessions.pop(token, None)
+            audit_logger.info("AUDIT | event=lock_session ip=%s", client_ip)
             return {"context": self.get_context(client_ip, None)}
 
     def authorize_action(
@@ -581,8 +751,10 @@ class ShiftAuthManager:
                 raise ValueError("Endereço IP inválido.") from exc
 
             clean_shift = str(shift or "").strip()
-            if not clean_shift or len(clean_shift) > 40:
-                raise ValueError("Perfil/turno inválido.")
+            if clean_shift not in VALID_SHIFTS:
+                raise ValueError(
+                    f"Perfil/turno inválido. Valores permitidos: {', '.join(VALID_SHIFTS)}."
+                )
             clean_label = str(label or "").strip()[:80]
 
             stations = self._config.get("stations", [])
@@ -606,6 +778,15 @@ class ShiftAuthManager:
                 if sess is not None and sess["role"] == "supervisor":
                     sess["active_shift"] = clean_shift
 
+            audit_logger.info(
+                "AUDIT | event=station_upsert actor_ip=%s actor_role=%s target_ip=%s shift=%s label=%r",
+                ctx["client_ip"],
+                ctx["role"],
+                target_ip,
+                clean_shift,
+                clean_label,
+            )
+
             return {
                 "station": {"ip": target_ip, "shift": clean_shift, "label": clean_label},
                 "stations": [dict(s) for s in stations],
@@ -620,7 +801,7 @@ class ShiftAuthManager:
         ip: str,
     ) -> dict[str, Any]:
         with self._lock:
-            self._require_station_manager(client_ip_raw, token)
+            ctx = self._require_station_manager(client_ip_raw, token)
             target_ip = _normalize_ip(ip)
             stations = self._config.get("stations", [])
             before = len(stations)
@@ -629,6 +810,13 @@ class ShiftAuthManager:
             self._config["stations"] = stations
             if deleted:
                 self._save_config_unlocked()
+            audit_logger.info(
+                "AUDIT | event=station_delete actor_ip=%s actor_role=%s target_ip=%s deleted=%s",
+                ctx["client_ip"],
+                ctx["role"],
+                target_ip,
+                deleted,
+            )
             return {
                 "deleted": deleted,
                 "ip": target_ip,

@@ -2,11 +2,11 @@
   "enabled": true,
   "localhost_default_shift": "Leitura",
   "pins": {
-    "faturamento": "1111",
-    "recepcao": "2222",
+    "faturamento": "GERAR_COM_python3_server.py_--hash-pin",
+    "recepcao": "GERAR_COM_python3_server.py_--hash-pin",
     "leitura": "",
-    "supervisor": "3333",
-    "admin": "9999"
+    "supervisor": "GERAR_COM_python3_server.py_--hash-pin",
+    "admin": "GERAR_COM_python3_server.py_--hash-pin"
   },
   "stations": [
     {
