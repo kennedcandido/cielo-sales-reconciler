@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import getpass
 import gzip
 import hashlib
 import json
@@ -25,19 +26,35 @@ import socket
 import sys
 import threading
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from backend.auth import ShiftAuthManager, _normalize_ip
+from backend.auth import ShiftAuthManager, _normalize_ip, hash_pin
 from backend.storage import SqliteDayStore
 
 BASE_DIR = Path(__file__).resolve().parent
 MAX_BODY_BYTES = 15 * 1024 * 1024  # 15 MB safety limit
+MAX_CONCURRENT_REQUESTS = 64
+REQUEST_SOCKET_TIMEOUT = 15
 ROLLOVER_CHECK_INTERVAL_SEC = 300  # 5 min background check
 GZIP_MIN_BYTES = 1024
 COMPRESSIBLE_CONTENT_PREFIXES = ("text/", "application/javascript", "application/json")
+SESSION_COOKIE_NAME = "cielo_shift_token"
+CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
 
 ALLOWED_STATIC_FILES = {
     "/": "index.html",
@@ -50,6 +67,7 @@ mimetypes.add_type("text/css; charset=utf-8", ".css")
 mimetypes.add_type("text/html; charset=utf-8", ".html")
 
 logger = logging.getLogger("cielo.server")
+audit_logger = logging.getLogger("cielo.audit")
 
 
 class CieloHTTPServer(ThreadingHTTPServer):
@@ -72,7 +90,25 @@ class CieloHTTPServer(ThreadingHTTPServer):
         self.static_root = static_root.resolve()
         self._vendor_cache: dict[Path, dict[str, Any]] = {}
         self._vendor_cache_lock = threading.Lock()
+        self._conn_sem = threading.Semaphore(MAX_CONCURRENT_REQUESTS)
         super().__init__(server_address, CieloRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(timeout=2.0):
+            logger.warning("Limite de conexões simultâneas atingido (%d); recusando %s", MAX_CONCURRENT_REQUESTS, client_address)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
     def get_static_asset(self, candidate: Path, *, cache_in_memory: bool = False) -> dict[str, Any]:
         st = candidate.stat()
@@ -121,9 +157,59 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
 
 class CieloRequestHandler(BaseHTTPRequestHandler):
     server: CieloHTTPServer
+    server_version = "CieloApp"
+    sys_version = ""
+    timeout = REQUEST_SOCKET_TIMEOUT
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         logger.info("%s - %s", self.address_string(), format % args)
+
+    def _is_https_request(self) -> bool:
+        peer_ip = _normalize_ip(str(self.client_address[0] if self.client_address else "127.0.0.1"))
+        if peer_ip in self.server.trusted_proxies:
+            proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+            if proto == "https":
+                return True
+        return False
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=(), payment=(), usb=()")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", CSP_POLICY)
+        if self._is_https_request():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
+    def _build_session_cookie(self, value: str, *, max_age: int) -> str:
+        parts = [
+            f"{SESSION_COOKIE_NAME}={value}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            f"Max-Age={max_age}",
+        ]
+        if self._is_https_request():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _verify_csrf_protection(self) -> None:
+        sec_fetch = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
+            raise PermissionError("Requisição cross-site bloqueada (CSRF).")
+
+        origin = self.headers.get("Origin", "").strip()
+        if origin:
+            origin_host = urlparse(origin).netloc.lower()
+            req_host = self.headers.get("Host", "").strip().lower()
+            if not origin_host or not req_host or origin_host != req_host:
+                raise PermissionError("Origem não autorizada (CSRF).")
+
+        xrw = self.headers.get("X-Requested-With", "").strip()
+        if not xrw:
+            raise PermissionError("Cabeçalho X-Requested-With obrigatório para esta operação.")
 
     def _get_client_ip(self) -> str:
         peer_ip = _normalize_ip(str(self.client_address[0] if self.client_address else "127.0.0.1"))
@@ -148,6 +234,16 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
         return peer_ip
 
     def _get_shift_token(self) -> str | None:
+        cookie_hdr = self.headers.get("Cookie", "")
+        if cookie_hdr:
+            jar = SimpleCookie()
+            try:
+                jar.load(cookie_hdr)
+                morsel = jar.get(SESSION_COOKIE_NAME)
+                if morsel and morsel.value.strip():
+                    return morsel.value.strip()
+            except Exception:  # noqa: BLE001
+                pass
         token = self.headers.get("X-Shift-Token")
         return token.strip() if token else None
 
@@ -168,7 +264,13 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
                 return True
         return False
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         use_gzip = len(body) >= GZIP_MIN_BYTES and self._client_accepts_gzip()
         if use_gzip:
@@ -180,11 +282,19 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.end_headers()
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _send_internal_error(self, exc: Exception) -> None:
+        logger.exception("Erro interno em %s %s: %s", self.command, self.path, exc)
+        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Erro interno no servidor."})
 
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length", "0")
@@ -196,6 +306,9 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Tamanho da requisição excede o limite permitido.")
         if length == 0:
             return {}
+        content_type = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise ValueError("Content-Type deve ser application/json.")
         raw = self.rfile.read(length)
         try:
             parsed = json.loads(raw.decode("utf-8"))
@@ -243,6 +356,7 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", cache_control)
             self.send_header("Vary", "Accept-Encoding")
+            self._send_security_headers()
             self.end_headers()
             return
 
@@ -266,6 +380,7 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
         self.send_header("ETag", etag)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache_control)
+        self._send_security_headers()
         self.end_headers()
         try:
             self.wfile.write(data)
@@ -383,7 +498,7 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
         except KeyError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else "Registro não encontrado."})
         except Exception as exc:  # noqa: BLE001
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Erro interno: {exc}"})
+            self._send_internal_error(exc)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -392,6 +507,8 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
         token = self._get_shift_token()
 
         try:
+            self._verify_csrf_protection()
+
             if path == "/api/shift/unlock":
                 body = self._read_json_body()
                 try:
@@ -407,12 +524,35 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
                 except RuntimeError as exc:
                     self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(exc)})
                     return
-                self._send_json(HTTPStatus.OK, result)
+
+                extra_headers: list[tuple[str, str]] = []
+                new_token = result.get("token")
+                if new_token:
+                    cookie_val = self._build_session_cookie(
+                        new_token,
+                        max_age=self.server.auth.session_ttl_seconds,
+                    )
+                    extra_headers.append(("Set-Cookie", cookie_val))
+
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "authenticated": bool(new_token or result.get("matched") == "open"),
+                        "matched": result.get("matched"),
+                        "context": result.get("context"),
+                    },
+                    extra_headers=extra_headers,
+                )
                 return
 
             if path == "/api/shift/lock":
                 result = self.server.auth.lock(client_ip, token)
-                self._send_json(HTTPStatus.OK, result)
+                clear_cookie = self._build_session_cookie("", max_age=0)
+                self._send_json(
+                    HTTPStatus.OK,
+                    result,
+                    extra_headers=[("Set-Cookie", clear_cookie)],
+                )
                 return
 
             if path == "/api/stations":
@@ -440,6 +580,14 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
                     headers=body.get("headers") or [],
                     rows=body.get("rows") or [],
                     ignored_count=body.get("ignored_count", 0),
+                )
+                audit_logger.info(
+                    "AUDIT | event=import_today ip=%s shift=%s file=%r added=%d preserved=%d",
+                    client_ip,
+                    authz["shift"],
+                    result["summary"]["filename"],
+                    result["summary"]["added"],
+                    result["summary"]["preserved_total"],
                 )
                 self._send_json(HTTPStatus.OK, result)
                 return
@@ -479,6 +627,15 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
                     lancado_por=authz["lancado_por"],
                     allow_override=authz["allow_override"],
                 )
+                audit_logger.info(
+                    "AUDIT | event=history_toggle ip=%s date=%s tid=%s status=%s shift=%s role=%s",
+                    client_ip,
+                    sale_date,
+                    result["item"]["tid"],
+                    result["item"]["status"],
+                    authz["shift"],
+                    authz["role"],
+                )
                 self._send_json(HTTPStatus.OK, result)
                 return
 
@@ -499,6 +656,15 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
                     rows=body.get("rows") or [],
                     ignored_count=body.get("ignored_count", 0),
                 )
+                audit_logger.info(
+                    "AUDIT | event=history_import ip=%s date=%s shift=%s file=%r added=%d preserved=%d",
+                    client_ip,
+                    sale_date,
+                    authz["shift"],
+                    result["summary"]["filename"],
+                    result["summary"]["added"],
+                    result["summary"]["preserved_total"],
+                )
                 self._send_json(HTTPStatus.OK, result)
                 return
 
@@ -510,7 +676,7 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
         except KeyError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else "Registro não encontrado."})
         except Exception as exc:  # noqa: BLE001
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Erro interno: {exc}"})
+            self._send_internal_error(exc)
 
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -518,6 +684,8 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
         parts = [p for p in path.split("/") if p]
 
         try:
+            self._verify_csrf_protection()
+
             # DELETE /api/stations/<ip>
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "stations":
                 target_ip = parts[2]
@@ -535,7 +703,7 @@ class CieloRequestHandler(BaseHTTPRequestHandler):
         except PermissionError as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Erro interno: {exc}"})
+            self._send_internal_error(exc)
 
 
 def _get_local_ip() -> str:
@@ -611,7 +779,20 @@ def main() -> None:
         default="",
         help="IPs de proxy reverso confiáveis separados por vírgula para ler X-Forwarded-For (ex: 127.0.0.1). Desativado por padrão.",
     )
+    parser.add_argument(
+        "--hash-pin",
+        action="store_true",
+        help="Gera um hash scrypt seguro para usar no arquivo data/shift_config.json e encerra.",
+    )
     args = parser.parse_args()
+
+    if args.hash_pin:
+        raw_pin = getpass.getpass("Digite o PIN/senha para gerar o hash scrypt: ") if sys.stdin.isatty() else sys.stdin.read().strip()
+        if not raw_pin.strip():
+            print("Erro: PIN/senha vazio.", file=sys.stderr)
+            sys.exit(1)
+        print(hash_pin(raw_pin))
+        return
 
     _configure_logging(args.log_file)
     trusted_proxies = {

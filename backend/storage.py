@@ -31,6 +31,8 @@ from typing import Any, Callable
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 VALID_SHIFTS = {"Faturamento", "Recepção"}
 VALID_STATUSES = {"pendente", "lancado"}
+MAX_IMPORT_ROWS = 20_000
+MAX_IMPORT_HEADERS = 50
 
 
 def parse_valor_br(val: Any) -> float:
@@ -764,6 +766,12 @@ class SqliteDayStore:
     ) -> dict[str, Any]:
         safe_shift = shift if shift in VALID_SHIFTS else "Faturamento"
         safe_filename = str(filename or "planilha.xlsx").strip()[:200]
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            raise ValueError("Formato inválido para cabeçalhos ou linhas.")
+        if len(headers) > MAX_IMPORT_HEADERS:
+            raise ValueError(f"Limite máximo de {MAX_IMPORT_HEADERS} colunas excedido.")
+        if len(rows) > MAX_IMPORT_ROWS:
+            raise ValueError(f"Limite máximo de {MAX_IMPORT_ROWS} linhas por importação excedido.")
         clean_headers = [str(h or "").strip() for h in headers]
 
         if not clean_headers:
@@ -1382,6 +1390,12 @@ class SqliteDayStore:
         safe_date = validate_iso_date(sale_date)
         safe_shift = shift if shift in VALID_SHIFTS else "Faturamento"
         safe_filename = str(filename or "planilha.xlsx").strip()[:200]
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            raise ValueError("Formato inválido para cabeçalhos ou linhas.")
+        if len(headers) > MAX_IMPORT_HEADERS:
+            raise ValueError(f"Limite máximo de {MAX_IMPORT_HEADERS} colunas excedido.")
+        if len(rows) > MAX_IMPORT_ROWS:
+            raise ValueError(f"Limite máximo de {MAX_IMPORT_ROWS} linhas por importação excedido.")
         clean_headers = [str(h or "").strip() for h in headers]
 
         if not clean_headers:
