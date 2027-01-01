@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import http.cookiejar
 import json
 import sqlite3
 import tempfile
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from backend.auth import ShiftAuthManager
+from backend.auth import ShiftAuthManager, hash_pin, is_hashed_pin, verify_pin
 from backend.storage import (
     SqliteDayStore,
     business_day_for,
@@ -75,12 +76,20 @@ class TestWalHistoryAndApi(unittest.TestCase):
         self.store.close()
         self.tmpdir.cleanup()
 
-    def _req(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    def _req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict]:
         data = None
-        headers = {}
+        headers = dict(extra_headers or {})
+        if method in ("POST", "DELETE") and "X-Requested-With" not in headers:
+            headers["X-Requested-With"] = "CieloApp"
         if body is not None:
             data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
+            headers.setdefault("Content-Type", "application/json")
         req = urllib.request.Request(
             f"{self.base_url}{path}", data=data, headers=headers, method=method
         )
@@ -517,6 +526,88 @@ class TestWalHistoryAndApi(unittest.TestCase):
             finally:
                 legacy_store.close()
 
+    def test_security_headers_csrf_and_sanitized_errors(self) -> None:
+        # 1. Security headers + hidden Python version banner
+        with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+            self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+            self.assertIn("script-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+            self.assertNotIn("unsafe-inline", resp.headers.get("Content-Security-Policy", "").split("script-src")[1].split(";")[0])
+            self.assertNotIn("Python", resp.headers.get("Server", ""))
+
+        # HSTS sent only when behind trusted proxy with X-Forwarded-Proto: https
+        self.server.trusted_proxies = {"127.0.0.1"}
+        req_https = urllib.request.Request(
+            f"{self.base_url}/api/health",
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        with urllib.request.urlopen(req_https, timeout=5) as resp:
+            self.assertIn("max-age=", resp.headers.get("Strict-Transport-Security", ""))
+        self.server.trusted_proxies = set()
+
+        # 2. CSRF protection: missing X-Requested-With -> 403
+        req_no_xrw = urllib.request.Request(
+            f"{self.base_url}/api/today/toggle",
+            data=json.dumps({"tid": "X", "status": "lancado", "shift": "Faturamento"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_no_xrw:
+            urllib.request.urlopen(req_no_xrw, timeout=5)
+        self.assertEqual(ctx_no_xrw.exception.code, 403)
+        ctx_no_xrw.exception.close()
+
+        # Cross-site Sec-Fetch-Site -> 403
+        st_cs, _ = self._req(
+            "POST",
+            "/api/today/toggle",
+            {"tid": "X", "status": "lancado", "shift": "Faturamento"},
+            extra_headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(st_cs, 403)
+
+        # Foreign Origin -> 403
+        st_orig, _ = self._req(
+            "POST",
+            "/api/today/toggle",
+            {"tid": "X", "status": "lancado", "shift": "Faturamento"},
+            extra_headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(st_orig, 403)
+
+        # Non-JSON Content-Type -> 400
+        st_ct, _ = self._req(
+            "POST",
+            "/api/today/toggle",
+            {"tid": "X", "status": "lancado", "shift": "Faturamento"},
+            extra_headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(st_ct, 400)
+
+        # 3. Import column limit enforced
+        too_many_headers = [f"Col{i}" for i in range(60)]
+        st_lim, _ = self._req(
+            "POST",
+            "/api/today/import",
+            {"filename": "bad.xlsx", "shift": "Faturamento", "headers": too_many_headers, "rows": []},
+        )
+        self.assertEqual(st_lim, 400)
+
+        # 4. Internal 500 errors must NOT leak exception details
+        orig_get_today = self.store.get_today
+        def _boom(**_kwargs: object) -> dict:
+            raise RuntimeError("secret-internal-path-/opt/private.db")
+        self.store.get_today = _boom  # type: ignore[method-assign]
+        try:
+            st_500, body_500 = self._req("GET", "/api/today")
+            self.assertEqual(st_500, 500)
+            self.assertNotIn("secret-internal-path", body_500.get("error", ""))
+            self.assertEqual(body_500.get("error"), "Erro interno no servidor.")
+        finally:
+            self.store.get_today = orig_get_today  # type: ignore[method-assign]
+
 
 class TestShiftAuthAndStationLocks(unittest.TestCase):
     def setUp(self) -> None:
@@ -552,6 +643,8 @@ class TestShiftAuthAndStationLocks(unittest.TestCase):
         )
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
+        self.cookie_jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookie_jar))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -568,9 +661,13 @@ class TestShiftAuthAndStationLocks(unittest.TestCase):
         path: str,
         body: dict | None = None,
         token: str | None = None,
+        *,
+        use_cookies: bool = True,
     ) -> tuple[int, dict]:
         data = None
         headers = {}
+        if method in ("POST", "DELETE"):
+            headers["X-Requested-With"] = "CieloApp"
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -579,8 +676,9 @@ class TestShiftAuthAndStationLocks(unittest.TestCase):
         req = urllib.request.Request(
             f"{self.base_url}{path}", data=data, headers=headers, method=method
         )
+        open_fn = self.opener.open if use_cookies else urllib.request.urlopen
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with open_fn(req, timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             try:
@@ -656,25 +754,25 @@ class TestShiftAuthAndStationLocks(unittest.TestCase):
         st_unreg_pin, _ = self._req("POST", "/api/shift/unlock", {"pin": "1111"})
         self.assertEqual(st_unreg_pin, 401)
 
-        # Supervisor unlocks on the gate screen -> still cannot read data until registering the PC,
-        # but CAN register 127.0.0.1 as Faturamento with nickname "Ana — Fat 01"!
+        # Supervisor unlocks on the gate screen -> sets HttpOnly cookie (raw token NOT leaked in JSON!)
         st_sup, sup = self._req("POST", "/api/shift/unlock", {"pin": "3333"})
         self.assertEqual(st_sup, 200)
+        self.assertTrue(sup["authenticated"])
+        self.assertNotIn("token", sup)
         self.assertFalse(sup["context"]["authorized"])
         self.assertTrue(sup["context"]["can_manage_stations"])
-        sup_token = sup["token"]
 
+        # Cookie automatically authenticates POST /api/stations
         st_reg, reg_res = self._req(
             "POST",
             "/api/stations",
             {"ip": "127.0.0.1", "shift": "Faturamento", "label": "Ana — Fat 01"},
-            token=sup_token,
         )
         self.assertEqual(st_reg, 200)
         self.assertTrue(reg_res["context"]["authorized"])
 
-        # Lock supervisor session -> 127.0.0.1 now runs cleanly as registered Faturamento ("Ana — Fat 01")
-        self._req("POST", "/api/shift/lock", token=sup_token)
+        # Lock supervisor session (clears HttpOnly cookie) -> 127.0.0.1 now runs cleanly as registered Faturamento ("Ana — Fat 01")
+        self._req("POST", "/api/shift/lock")
 
         headers = ["Data da venda", "Valor bruto", "TID"]
         st_imp, _ = self._req(
@@ -704,15 +802,13 @@ class TestShiftAuthAndStationLocks(unittest.TestCase):
 
         # Switch to Recepção via PIN (2222) -> cannot unmark Faturamento's row (403),
         # and launching TID-LOCK-2 does NOT stamp "Ana — Fat 01"!
-        st_ur, ur = self._req("POST", "/api/shift/unlock", {"pin": "2222"})
+        st_ur, _ = self._req("POST", "/api/shift/unlock", {"pin": "2222"})
         self.assertEqual(st_ur, 200)
-        rec_token = ur["token"]
 
         st_forb, _ = self._req(
             "POST",
             "/api/today/toggle",
             {"tid": "TID-LOCK-1", "status": "pendente", "shift": "Recepção"},
-            token=rec_token,
         )
         self.assertEqual(st_forb, 403)
 
@@ -720,22 +816,19 @@ class TestShiftAuthAndStationLocks(unittest.TestCase):
             "POST",
             "/api/today/toggle",
             {"tid": "TID-LOCK-2", "status": "lancado", "shift": "Recepção"},
-            token=rec_token,
         )
         self.assertEqual(st_rec_ok, 200)
         self.assertEqual(rec_item["item"]["turno"], "Recepção")
         self.assertIsNone(rec_item["item"]["lancado_por"])
 
         # Re-register 127.0.0.1 as "Leitura" via Admin -> can read (200), cannot toggle (403)!
-        _, adm = self._req("POST", "/api/shift/unlock", {"pin": "9999"})
-        adm_token = adm["token"]
+        self._req("POST", "/api/shift/unlock", {"pin": "9999"})
         self._req(
             "POST",
             "/api/stations",
             {"ip": "127.0.0.1", "shift": "Leitura", "label": "Host Servidor"},
-            token=adm_token,
         )
-        self._req("POST", "/api/shift/lock", token=adm_token)
+        self._req("POST", "/api/shift/lock")
 
         st_ro_get, _ = self._req("GET", "/api/today")
         self.assertEqual(st_ro_get, 200)
@@ -800,6 +893,65 @@ class TestShiftAuthAndStationLocks(unittest.TestCase):
         self.assertNotIn("stale.deadbeef", self.auth._sessions)
         self.assertNotIn("192.168.1.55", self.auth._failures)
         self.assertIn(active_token, self.auth._sessions)
+
+    def test_pin_hashing_fail_closed_progressive_lockout_and_shift_allowlist(self) -> None:
+        # 1. Plaintext PINs written in setUp MUST have been auto-migrated to salted scrypt hashes on disk
+        raw_disk = (self.data_dir / "shift_config.json").read_text(encoding="utf-8")
+        self.assertNotIn('"1111"', raw_disk)
+        self.assertNotIn('"9999"', raw_disk)
+        parsed_disk = json.loads(raw_disk)
+        self.assertTrue(is_hashed_pin(parsed_disk["pins"]["admin"]))
+        self.assertTrue(verify_pin("9999", parsed_disk["pins"]["admin"]))
+        self.assertFalse(verify_pin("0000", parsed_disk["pins"]["admin"]))
+        self.assertTrue(is_hashed_pin(hash_pin("secret-pin-123")))
+
+        # 2. HttpOnly + SameSite=Strict cookie set on HTTP unlock
+        req_unlock = urllib.request.Request(
+            f"{self.base_url}/api/shift/unlock",
+            data=json.dumps({"pin": "9999"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Requested-With": "CieloApp"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_unlock, timeout=5) as resp:
+            set_cookie = resp.headers.get("Set-Cookie", "")
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("SameSite=Strict", set_cookie)
+            body = json.loads(resp.read().decode("utf-8"))
+            self.assertNotIn("token", body)
+
+        # 3. Progressive lockout backoff: 1st lockout = 30s, 2nd lockout = 120s
+        ip_bf = "192.168.1.77"
+        for _ in range(5):
+            with self.assertRaises(PermissionError):
+                self.auth.unlock(ip_bf, pin="wrong")
+        with self.assertRaises(RuntimeError) as lock1:
+            self.auth.unlock(ip_bf, pin="wrong")
+        self.assertIn("Aguarde", str(lock1.exception))
+        self.assertEqual(self.auth._failures[ip_bf]["strikes"], 1)
+
+        # Expire 1st lockout and trigger 2nd lockout -> duration must escalate to 120s
+        self.auth._failures[ip_bf]["locked_until"] = time.time() - 1
+        for _ in range(5):
+            with self.assertRaises(PermissionError):
+                self.auth.unlock(ip_bf, pin="wrong")
+        self.assertEqual(self.auth._failures[ip_bf]["strikes"], 2)
+        self.assertGreater(self.auth._failures[ip_bf]["locked_until"] - time.time(), 100)
+
+        # 4. Strict shift allowlist in upsert_station
+        adm_tok = self.auth.unlock("192.168.1.101", pin="9999")["token"]
+        with self.assertRaises(ValueError):
+            self.auth.upsert_station("192.168.1.101", adm_tok, ip="192.168.1.50", shift="PerfilInvalido")
+
+        # 5. Fail-Closed when shift_config.json is corrupt
+        with tempfile.TemporaryDirectory() as bad_dir:
+            bad_path = Path(bad_dir) / "shift_config.json"
+            bad_path.write_text("{ invalid json !!!", encoding="utf-8")
+            bad_auth = ShiftAuthManager(bad_dir)
+            self.assertTrue(bad_auth.enabled)
+            ctx = bad_auth.get_context("127.0.0.1")
+            self.assertFalse(ctx["authorized"])
+            with self.assertRaises(PermissionError):
+                bad_auth.require_authorized_read("127.0.0.1")
 
 
 if __name__ == "__main__":
